@@ -33,22 +33,31 @@ const OUT_SCHEMA = {
 
 type Out = { sourceLang: LanguageCode; texts: { lang: LanguageCode; text: string }[] };
 
-async function call(system: string, user: string): Promise<Out | null> {
+// 家族の会話の通訳（いちばん回数が多い）だけ軽いモデルで試す。お知らせへの答え・朝の通知の訳は MODEL のまま。
+// Haiku はサーバー側の切り替え（fallbacks）が無いので付けない。断られた・失敗したときは MODEL でもう一度訳す。
+const INTERPRET_MODEL = "claude-haiku-5-5";
+
+async function call(system: string, user: string, model: string = MODEL): Promise<Out | null> {
   if (!process.env.ANTHROPIC_API_KEY) return null;
   try {
     const res = await new Anthropic().beta.messages.create({
-      model: MODEL,
+      model,
       max_tokens: 3000,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
+      ...(model === MODEL ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
       output_config: { effort: "low", format: { type: "json_schema", schema: OUT_SCHEMA } },
       system,
       messages: [{ role: "user", content: user }],
     });
+    if (res.stop_reason === "refusal") {
+      console.error("interpret: refusal", model);
+      return null;
+    }
     const text = res.content.find((b) => b.type === "text");
-    return text && text.type === "text" ? (JSON.parse(text.text) as Out) : null;
+    const out = text && text.type === "text" ? (JSON.parse(text.text) as Out) : null;
+    if (out && model !== MODEL) console.log("interpret: ok", model, res.usage.input_tokens, res.usage.output_tokens);
+    return out;
   } catch (e) {
-    console.error("interpret:", e instanceof Anthropic.APIError ? e.status : "failed");
+    console.error("interpret:", model, e instanceof Anthropic.APIError ? e.status : "failed");
     return null;
   }
 }
@@ -79,7 +88,8 @@ export function speakerRole(chat: ChatDoc, userId: string): FamilyRole | undefin
 
 /** speaker は送った人の家族の中の役割だけ（名前は渡さない） */
 export async function translateChat(text: string, targets: LanguageCode[], speaker?: FamilyRole): Promise<Out | null> {
-  return call(TRANSLATE_SYSTEM, `訳す先の言葉: ${targets.map((t) => `${langName(t)}（${t}）`).join("、")}\n${speaker ? `送った人: ${SPEAKER[speaker]}\n` : ""}\nメッセージ:\n${text}`);
+  const user = `訳す先の言葉: ${targets.map((t) => `${langName(t)}（${t}）`).join("、")}\n${speaker ? `送った人: ${SPEAKER[speaker]}\n` : ""}\nメッセージ:\n${text}`;
+  return (await call(TRANSLATE_SYSTEM, user, INTERPRET_MODEL)) ?? call(TRANSLATE_SYSTEM, user);
 }
 
 const ANSWER_SYSTEM = `あなたは、家族の書類を預かる執事です。家族のグループで、執事が送った「家族へのお知らせ」への返信で質問されました。
